@@ -1,0 +1,77 @@
+# Local development stack. `make dev` runs this.
+# Source folders are bind-mounted, so code edits reload without rebuilding images.
+
+x-core: &core
+  build: ./services/core
+  env_file: .env
+  volumes:
+    - ./services/core/mizan:/app/mizan
+    - ./services/core/tests:/app/tests
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mizan}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mizan}
+      POSTGRES_DB: ${POSTGRES_DB:-mizan}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Runs pending Alembic migrations once, then exits. The API waits for it.
+  migrate:
+    <<: *core
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  api:
+    <<: *core
+    command: ["uvicorn", "mizan.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *core
+    command: ["celery", "-A", "mizan.worker.app", "worker", "--loglevel=INFO", "--concurrency=2"]
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile.dev
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+      WATCHPACK_POLLING: "true"   # file-change detection through Windows bind mounts
+    volumes:
+      - ./apps/web:/app
+      - /app/node_modules          # keep the image's Linux node_modules, not the host's
+      - /app/.next
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
